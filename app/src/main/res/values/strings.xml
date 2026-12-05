@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">B+ AutoClicker</string>
+    <string name="a11y_desc">يستخدم B+ AutoClicker هذه الخدمة لتنفيذ النقرات والسحبات التي تحددها أنت فقط، ولا يقرأ محتوى الشاشة ولا يجمع أي بيانات. / B+ AutoClicker uses this service only to perform the taps and swipes you set up. It does not read screen content or collect data.</string>
+</resources>
