@@ -80,14 +80,15 @@ object Sheet {
         dlg = show(a, title, col); return dlg
     }
 
-    fun confirm(a: Activity, msg: String, okText: String, danger: Boolean, onOk: () -> Unit): Dialog {
-        val col = Ui.col(a); var dlg: Dialog? = null
+    /** onCancel fires on any dismiss that did not come from the OK button (Cancel button or outside touch). */
+    fun confirm(a: Activity, msg: String, okText: String, danger: Boolean, onCancel: (() -> Unit)? = null, onOk: () -> Unit): Dialog {
+        val col = Ui.col(a); var dlg: Dialog? = null; var ok = false
         col.addView(Ui.tv(a, msg, 16f, Th.text).also { it.setPadding(0, 0, 0, Ui.dp(a, 8)) })
-        val b = Ui.btn(a, okText, true) { dlg?.dismiss(); onOk() }
+        val b = Ui.btn(a, okText, true) { ok = true; dlg?.dismiss(); onOk() }
         if (danger) b.background = Ui.bg(0xFFD64545.toInt(), 12, a)
         col.addView(b, Ui.lp(-1, Ui.dp(a, 52), 0f, 0, a).also { it.topMargin = Ui.dp(a, 8) })
         col.addView(quiet(a, L.t("إلغاء", "Cancel"), Th.muted) { dlg?.dismiss() })
-        dlg = show(a, null, col); return dlg
+        dlg = show(a, null, col) { if (!ok) onCancel?.invoke() }; return dlg
     }
 
     fun ask(a: Activity, title: String, text: String, okText: String, onOk: (String) -> Unit): Dialog {

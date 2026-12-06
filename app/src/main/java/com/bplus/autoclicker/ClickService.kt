@@ -2,6 +2,8 @@ package com.bplus.autoclicker
 
 import android.accessibilityservice.AccessibilityService
 import android.accessibilityservice.GestureDescription
+import android.app.AlarmManager
+import android.app.PendingIntent
 import android.content.BroadcastReceiver
 import android.content.ComponentName
 import android.content.Context
@@ -20,6 +22,9 @@ import android.view.View
 import android.view.WindowManager
 import android.view.accessibility.AccessibilityEvent
 import android.widget.Toast
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 
 /** Draws the floating panel and point markers as accessibility overlays (no "draw over apps" permission) and performs the taps and swipes. */
 class ClickService : AccessibilityService() {
@@ -260,6 +265,9 @@ class ClickService : AccessibilityService() {
     // ---------- running ----------
     fun runScript(id: String) {
         val s = store.get(id) ?: return
+        // never silently wipe the points the user has arranged: back up a non-empty draft first
+        val cur = store.draft()
+        if (cur.pts.isNotEmpty()) store.put(cur.copy(store.newId(), L.t("نسخة احتياطية", "Backup") + " " + SimpleDateFormat("d/M HH:mm", Locale.getDefault()).format(Date())))
         store.saveDraft(s.copy("draft", s.name)); showPanel(); startRun()
     }
 
@@ -331,14 +339,48 @@ class ClickService : AccessibilityService() {
     }
 }
 
+/** Shared schedule-alarm helpers so the app and the boot receiver arm and cancel the same PendingIntents. */
+object Alarms {
+    fun intent(ctx: Context, id: String): PendingIntent =
+        PendingIntent.getBroadcast(ctx, id.hashCode(), Intent(ctx, ScheduleReceiver::class.java).putExtra("id", id), PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
+    fun arm(ctx: Context, s: Script) {
+        val am = ctx.getSystemService(Context.ALARM_SERVICE) as AlarmManager
+        am.setAlarmClock(AlarmManager.AlarmClockInfo(s.schedule, PendingIntent.getActivity(ctx, 0, Intent(ctx, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE)), intent(ctx, s.id))
+    }
+    fun cancel(ctx: Context, id: String) { (ctx.getSystemService(Context.ALARM_SERVICE) as AlarmManager).cancel(intent(ctx, id)) }
+}
+
 /** Fires saved-script schedules set with AlarmManager.setAlarmClock. */
 class ScheduleReceiver : BroadcastReceiver() {
     override fun onReceive(c: Context, i: Intent) {
         val id = i.getStringExtra("id") ?: return
-        val svc = ClickService.inst
+        L.mode = Prefs(c).lang; L.resolve(c)
         val store = Store(c)
-        store.get(id)?.let { it.schedule = 0; store.put(it) }
-        if (svc == null) Toast.makeText(c, "B+ AutoClicker: " + (if (Prefs(c).lang == 2) "service is off" else "الخدمة غير مفعّلة"), Toast.LENGTH_LONG).show()
-        else svc.runScript(id)
+        val s = store.get(id)
+        if (s != null) { s.schedule = 0; store.put(s) }
+        val svc = ClickService.inst
+        if (svc == null) {
+            // the run is missed: say so and leave a record in the history instead of vanishing quietly
+            if (s != null) store.addHistory(HistItem(System.currentTimeMillis(), s.name.ifBlank { L.t("سكربت", "Script") }, 0, 0, L.t("فاتت الجدولة: الخدمة كانت متوقفة", "Missed schedule: the service was off")))
+            Toast.makeText(c, "B+ AutoClicker: " + L.t("الخدمة غير مفعّلة، فاتت الجدولة", "service is off, the scheduled run was missed"), Toast.LENGTH_LONG).show()
+        } else svc.runScript(id)
+    }
+}
+
+/** Re-arms script schedules after a reboot; schedules missed while the phone was off are recorded in history. */
+class BootReceiver : BroadcastReceiver() {
+    override fun onReceive(c: Context, i: Intent) {
+        if (i.action != Intent.ACTION_BOOT_COMPLETED) return
+        L.mode = Prefs(c).lang; L.resolve(c)
+        val store = Store(c); val now = System.currentTimeMillis()
+        store.list().forEach { s ->
+            if (s.schedule > 0) {
+                if (s.schedule > now) Alarms.arm(c, s)
+                else {
+                    store.addHistory(HistItem(now, s.name.ifBlank { L.t("سكربت", "Script") }, 0, 0, L.t("فاتت الجدولة: الجهاز كان مطفأ", "Missed schedule: the phone was off")))
+                    s.schedule = 0; store.put(s)
+                }
+            }
+        }
     }
 }

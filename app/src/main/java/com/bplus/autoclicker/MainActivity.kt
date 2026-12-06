@@ -1,9 +1,7 @@
 package com.bplus.autoclicker
 
 import android.app.Activity
-import android.app.AlarmManager
 import android.app.AlertDialog
-import android.app.PendingIntent
 import android.app.TimePickerDialog
 import android.content.ClipboardManager
 import android.content.Context
@@ -16,7 +14,6 @@ import android.os.Looper
 import android.provider.Settings
 import android.view.Gravity
 import android.view.View
-import android.view.ViewGroup
 import android.widget.*
 import androidx.activity.OnBackPressedCallback
 import java.text.SimpleDateFormat
@@ -114,10 +111,9 @@ class MainActivity : androidx.activity.ComponentActivity() {
     }
 
     private fun askNumber(title: String, cur: Int, unit: String, min: Int, max: Int, onOk: (Int) -> Unit) {
-        val d = Sheet.ask(this, title, if (cur > 0) cur.toString() else "", L.t("حفظ", "Save")) { s ->
+        Sheet.ask(this, title, if (cur > 0) cur.toString() else "", L.t("حفظ", "Save")) { s ->
             val n = s.trim().toIntOrNull(); if (n == null || n < min || n > max) toast(L.t("أدخل رقما بين $min و $max $unit", "Enter a number from $min to $max $unit")) else onOk(n)
         }
-        (d.window?.decorView?.findViewById<View>(android.R.id.content) as? ViewGroup)?.let { }
     }
 
     // ---------------- Home ----------------
@@ -150,9 +146,13 @@ class MainActivity : androidx.activity.ComponentActivity() {
         }
         l.addView(st)
         l.addView(Sheet.chips(c, listOf(L.t("نقرة واحدة", "Single tap"), L.t("نقاط متعددة", "Multi point")), prefs.mode) { m ->
-            prefs.mode = m
-            if (m == 0 && d.pts.size > 1) { while (d.pts.size > 1) d.pts.removeAt(d.pts.size - 1); store.saveDraft(d); svc?.refreshPoints() }
-            render()
+            if (m == 0 && d.pts.size > 1) {
+                Sheet.confirm(c, L.t("وضع النقرة الواحدة يستخدم نقطة واحدة فقط؛ سيُحذف ${d.pts.size - 1} نقطة إضافية.", "Single tap mode uses one point only; ${d.pts.size - 1} extra point(s) will be deleted."), L.t("حذف والتبديل", "Delete and switch"), true, onCancel = { render() }) {
+                    prefs.mode = 0
+                    while (d.pts.size > 1) d.pts.removeAt(d.pts.size - 1); store.saveDraft(d); svc?.refreshPoints()
+                    render()
+                }
+            } else { prefs.mode = m; render() }
         })
         val pc = Ui.card(c)
         pc.addView(Ui.stepRow(c, L.t("الفاصل بين النقرات", "Interval"), Timing.label(d.interval),
@@ -173,7 +173,9 @@ class MainActivity : androidx.activity.ComponentActivity() {
         val pts = Ui.card(c)
         val ptRow = Ui.row(c)
         ptRow.addView(Ui.tv(c, L.t("النقاط الحالية: ${d.pts.size}", "Current points: ${d.pts.size}"), 15f, Th.text, true), LinearLayout.LayoutParams(0, -2, 1f))
-        ptRow.addView(Ui.tv(c, L.t("مسح", "Clear"), 14f, 0xFFFF7A7A.toInt(), true).apply { setPadding(Ui.dp(c, 12), Ui.dp(c, 6), Ui.dp(c, 12), Ui.dp(c, 6)); setOnClickListener { d.pts.clear(); store.saveDraft(d); svc?.refreshPoints(); render() } })
+        ptRow.addView(Ui.tv(c, L.t("مسح", "Clear"), 14f, 0xFFFF7A7A.toInt(), true).apply { setPadding(Ui.dp(c, 12), Ui.dp(c, 6), Ui.dp(c, 12), Ui.dp(c, 6)); setOnClickListener {
+            if (d.pts.isNotEmpty()) Sheet.confirm(c, L.t("مسح كل النقاط الحالية (${d.pts.size})؟", "Clear all current points (${d.pts.size})?"), L.t("مسح", "Clear"), true) { d.pts.clear(); store.saveDraft(d); svc?.refreshPoints(); render() }
+        } })
         pts.addView(ptRow)
         pts.addView(Ui.tv(c, L.t("أضف النقاط بزر + في اللوحة العائمة، واسحبها لمكانها، واضغطها لتعديل نوعها.", "Add points with + on the floating panel, drag them into place, tap one to edit its type."), 12f, Th.muted))
         l.addView(pts)
@@ -194,6 +196,23 @@ class MainActivity : androidx.activity.ComponentActivity() {
 
     // ---------------- Scripts ----------------
     private fun loadScript(s: Script) {
+        // never silently wipe the points the user has arranged on Home: ask first, offering to save them
+        if (store.draft().pts.isNotEmpty()) {
+            val body = Ui.col(this)
+            body.addView(Ui.tv(this, L.t("لديك نقاط غير محفوظة في الرئيسية. تحميل «${s.name}» سيستبدلها.", "You have unsaved points on Home. Loading \u201c${s.name}\u201d will replace them."), 15f, Th.text))
+            var dlg: android.app.Dialog? = null
+            body.addView(Sheet.primary(this, L.t("حفظها كسكربت ثم التحميل", "Save them as a script, then load")) {
+                store.put(store.draft().copy(store.newId(), L.t("قبل التحميل", "Before load") + " " + when1(System.currentTimeMillis())))
+                dlg?.dismiss(); loadScriptNow(s) })
+            body.addView(Sheet.quiet(this, L.t("استبدال بدون حفظ", "Replace without saving"), 0xFFFF7A7A.toInt()) { dlg?.dismiss(); loadScriptNow(s) })
+            body.addView(Sheet.quiet(this, L.t("إلغاء", "Cancel"), Th.muted) { dlg?.dismiss() })
+            dlg = Sheet.show(this, L.t("استبدال النقاط الحالية؟", "Replace current points?"), body)
+            return
+        }
+        loadScriptNow(s)
+    }
+
+    private fun loadScriptNow(s: Script) {
         store.saveDraft(s.copy("draft", s.name)); if (s.pts.size > 1) prefs.mode = 1
         ClickService.inst?.refreshPoints()
         toast(L.t("تم التحميل. شغّل اللوحة العائمة ثم اضغط تشغيل.", "Loaded. Show the floating panel and press play."))
@@ -202,16 +221,11 @@ class MainActivity : androidx.activity.ComponentActivity() {
 
     private fun when1(ms: Long): String = SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date(ms))
 
-    private fun alarmIntent(id: String): PendingIntent =
-        PendingIntent.getBroadcast(this, id.hashCode(), Intent(this, ScheduleReceiver::class.java).putExtra("id", id), PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
-
     private fun schedule(s: Script) {
         val now = Calendar.getInstance()
         TimePickerDialog(this, { _, hh, mm ->
             val t = Calendar.getInstance().apply { set(Calendar.HOUR_OF_DAY, hh); set(Calendar.MINUTE, mm); set(Calendar.SECOND, 0); set(Calendar.MILLISECOND, 0); if (timeInMillis <= System.currentTimeMillis()) add(Calendar.DAY_OF_YEAR, 1) }
-            val am = getSystemService(Context.ALARM_SERVICE) as AlarmManager
-            am.setAlarmClock(AlarmManager.AlarmClockInfo(t.timeInMillis, PendingIntent.getActivity(this, 0, Intent(this, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE)), alarmIntent(s.id))
-            s.schedule = t.timeInMillis; store.put(s)
+            s.schedule = t.timeInMillis; Alarms.arm(this, s); store.put(s)
             toast(L.t("سيبدأ التشغيل ${when1(t.timeInMillis)} (شغّل الخدمة والشاشة)", "Will start at ${when1(t.timeInMillis)} (service must be on, screen awake)")); render()
         }, now.get(Calendar.HOUR_OF_DAY), now.get(Calendar.MINUTE), false).show()
     }
@@ -221,12 +235,12 @@ class MainActivity : androidx.activity.ComponentActivity() {
         items.add(Triple(L.t("تغيير الاسم", "Rename"), Th.text) { Sheet.ask(this, L.t("اسم السكربت", "Script name"), s.name, L.t("حفظ", "Save")) { n -> s.name = n.trim().ifBlank { s.name }.take(60); store.put(s); render() } })
         items.add(Triple(L.t("جدولة بدء التشغيل", "Schedule start"), Th.text) { schedule(s) })
         if (s.schedule > System.currentTimeMillis()) items.add(Triple(L.t("إلغاء الجدولة", "Cancel schedule"), Th.text) {
-            (getSystemService(Context.ALARM_SERVICE) as AlarmManager).cancel(alarmIntent(s.id)); s.schedule = 0; store.put(s); render() })
+            Alarms.cancel(this, s.id); s.schedule = 0; store.put(s); render() })
         items.add(Triple(L.t("نسخ", "Duplicate"), Th.text) { store.put(s.copy(store.newId(), s.name + " 2")); render() })
         items.add(Triple(L.t("مشاركة / تصدير", "Share / export"), Th.text) {
             startActivity(Intent.createChooser(Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT, store.export(s)), L.t("مشاركة", "Share"))) })
         items.add(Triple(L.t("حذف", "Delete"), 0xFFFF7A7A.toInt()) { Sheet.confirm(this, L.t("حذف «${s.name}»؟", "Delete \u201c${s.name}\u201d?"), L.t("حذف", "Delete"), true) {
-            (getSystemService(Context.ALARM_SERVICE) as AlarmManager).cancel(alarmIntent(s.id)); store.delete(s.id); render() } })
+            Alarms.cancel(this, s.id); store.delete(s.id); render() } })
         Sheet.menu(this, s.name, items)
     }
 
@@ -270,7 +284,7 @@ class MainActivity : androidx.activity.ComponentActivity() {
             card.addView(Ui.tv(c, L.t("${it.clicks} نقرة", "${it.clicks} clicks") + " \u00B7 ${it.secs} " + L.t("ث", "s") + " \u00B7 ${f.format(Date(it.time))}", 12f, Th.muted))
             card.addView(Ui.tv(c, it.why, 12f, Th.muted)); l.addView(card)
         }
-        if (h.isNotEmpty()) l.addView(Ui.btn(c, L.t("مسح السجل", "Clear history")) { store.clearHistory(); render() }, Ui.lp(-1, -2, 0f, 6, c))
+        if (h.isNotEmpty()) l.addView(Ui.btn(c, L.t("مسح السجل", "Clear history")) { Sheet.confirm(c, L.t("مسح كل السجل؟", "Clear the whole history?"), L.t("مسح", "Clear"), true) { store.clearHistory(); render() } }, Ui.lp(-1, -2, 0f, 6, c))
         return page
     }
 
@@ -360,9 +374,9 @@ class MainActivity : androidx.activity.ComponentActivity() {
             val cur = packageManager.getPackageInfo(packageName, 0).versionName ?: "0"
             val r = try { Updater.latest(cur, prefs.prerelease) } catch (e: Exception) { null }
             ui.post {
-                if (isFinishing) return@post
+                if (isFinishing || isDestroyed) return@post
                 dlg?.dismiss()
-                if (r != null || !silent) prefs.lastCheck = System.currentTimeMillis()
+                prefs.lastCheck = System.currentTimeMillis()
                 if (r == null) { if (!silent) toast(L.t("تعذر التحقق من التحديث", "Could not check for updates")); return@post }
                 if (!Updater.newer(r.version, cur)) { if (!silent) toast(L.t("أنت على آخر إصدار ($cur)", "You are on the latest version ($cur)")); return@post }
                 if (r.sha256.isEmpty()) { if (!silent) toast(L.t("هذا الإصدار بدون بصمة تحقق، لن يتم تثبيته", "This release has no checksum, it will not be installed")); return@post }
@@ -386,11 +400,14 @@ class MainActivity : androidx.activity.ComponentActivity() {
         body.addView(pct); body.addView(bar, Ui.lp(-1, -2, 0f, 0, this).also { it.topMargin = Ui.dp(this, 10); it.bottomMargin = Ui.dp(this, 10) })
         val dlg = Sheet.show(this, L.t("جاري التنزيل", "Downloading"), body); dlg.setCancelable(false)
         thread {
-            val f = Updater.download(this, r) { p -> ui.post { pct.text = "$p%"; bar.progress = p } }
+            val res = Updater.download(this, r) { p -> ui.post { if (!isFinishing && !isDestroyed) { pct.text = "$p%"; bar.progress = p } } }
             ui.post {
+                if (isFinishing || isDestroyed) return@post
                 dlg.dismiss()
+                val f = res.file
                 when {
-                    f == null -> toast(L.t("فشل التنزيل أو التحقق من البصمة", "Download or checksum check failed"))
+                    f == null && res.hashBad -> toast(L.t("الملف الذي نُزّل لا يطابق البصمة، أُلغي التثبيت", "The downloaded file does not match its checksum, install cancelled"))
+                    f == null -> toast(L.t("تعذّر التنزيل، تحقق من الاتصال بالإنترنت", "The download failed, check the internet connection"))
                     !Updater.sameSigner(this, f) -> { f.delete(); toast(L.t("توقيع الملف لا يطابق التطبيق، تم الإلغاء", "Signature does not match this app, cancelled")) }
                     else -> if (!Updater.install(this, f)) toast(L.t("اسمح بالتثبيت من هذا التطبيق ثم أعد المحاولة", "Allow installs from this app, then try again"))
                 }

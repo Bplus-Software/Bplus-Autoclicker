@@ -65,7 +65,10 @@ object Updater {
         return best
     }
 
-    fun download(ctx: Context, r: Release, progress: (Int) -> Unit): File? {
+    /** file = the verified APK; null with hashBad = the download did not match the checksum, null with hashBad false = network/IO failure. */
+    class Dl(val file: File?, val hashBad: Boolean)
+
+    fun download(ctx: Context, r: Release, progress: (Int) -> Unit): Dl {
         return try {
             val dir = File(ctx.cacheDir, "update"); dir.mkdirs(); dir.listFiles()?.forEach { it.delete() }
             val f = File(dir, "BPlus-AutoClicker-${r.version}.apk")
@@ -78,8 +81,8 @@ object Updater {
                 while (i.read(b).also { k = it } > 0) { o.write(b, 0, k); md.update(b, 0, k); n += k; if (total > 0) progress((n * 100 / total).toInt()) }
             } }
             val hex = md.digest().joinToString("") { "%02x".format(it) }
-            if (r.sha256.isEmpty() || hex != r.sha256) { f.delete(); null } else f
-        } catch (e: Exception) { null }
+            if (r.sha256.isEmpty() || hex != r.sha256) { f.delete(); Dl(null, true) } else Dl(f, false)
+        } catch (e: Exception) { Dl(null, false) }
     }
 
     private fun certs(ctx: Context, path: String?): Set<String> {

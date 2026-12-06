@@ -1,6 +1,9 @@
 package com.bplus.autoclicker
 
 import android.content.Context
+import android.os.Handler
+import android.os.Looper
+import android.widget.Toast
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
@@ -100,20 +103,49 @@ object Timing {
 data class HistItem(val time: Long, val name: String, val clicks: Int, val secs: Int, val why: String)
 
 class Store(ctx: Context) {
-    private val dir = File(ctx.filesDir, "data").apply { mkdirs() }
+    private val app = ctx.applicationContext
+    private val dir = File(app.filesDir, "data").apply { mkdirs() }
     private val scriptsF = File(dir, "scripts.json")
     private val draftF = File(dir, "draft.json")
     private val histF = File(dir, "history.json")
 
-    @Synchronized fun draft(): Script = try { Script.from(JSONObject(draftF.readText())).also { it.id = "draft" } } catch (e: Exception) { Script("draft", "") }
-    @Synchronized fun saveDraft(s: Script) { s.id = "draft"; draftF.writeText(s.toJson().toString()) }
+    /** Writes via a temp file + rename, so a kill mid-write never leaves a half-written file. */
+    private fun writeAtomic(f: File, text: String) {
+        try {
+            val tmp = File(f.parentFile, f.name + ".tmp")
+            tmp.writeText(text)
+            if (!tmp.renameTo(f)) { f.writeText(text); tmp.delete() }
+        } catch (e: Exception) { }
+    }
+
+    /** A file that exists but cannot be parsed is kept as a .bak copy and the user is told, instead of silently showing nothing. */
+    private fun corrupted(f: File, label: String) {
+        try { f.copyTo(File(f.parentFile, f.name + ".bak"), overwrite = true); f.delete() } catch (e: Exception) { }
+        Handler(Looper.getMainLooper()).post {
+            try { Toast.makeText(app, L.t("تعذّرت قراءة $label المحفوظة، وحُفظت نسخة احتياطية منها", "Could not read the saved $label; a backup copy was kept"), Toast.LENGTH_LONG).show() } catch (e: Exception) { }
+        }
+    }
+
+    @Synchronized fun draft(): Script {
+        if (draftF.exists()) {
+            try { return Script.from(JSONObject(draftF.readText())).also { it.id = "draft" } }
+            catch (e: Exception) { corrupted(draftF, L.t("المسودة", "draft")) }
+        }
+        return Script("draft", "")
+    }
+    @Synchronized fun saveDraft(s: Script) { s.id = "draft"; writeAtomic(draftF, s.toJson().toString()) }
 
     @Synchronized fun list(): MutableList<Script> {
-        val out = mutableListOf<Script>()
-        try { val a = JSONArray(scriptsF.readText()); for (i in 0 until a.length()) out.add(Script.from(a.getJSONObject(i))) } catch (e: Exception) { }
-        return out
+        if (scriptsF.exists()) {
+            try {
+                val a = JSONArray(scriptsF.readText()); val out = mutableListOf<Script>()
+                for (i in 0 until a.length()) out.add(Script.from(a.getJSONObject(i)))
+                return out
+            } catch (e: Exception) { corrupted(scriptsF, L.t("السكربتات", "scripts")) }
+        }
+        return mutableListOf()
     }
-    @Synchronized private fun write(l: List<Script>) { val a = JSONArray(); l.forEach { a.put(it.toJson()) }; scriptsF.writeText(a.toString()) }
+    @Synchronized private fun write(l: List<Script>) { val a = JSONArray(); l.forEach { a.put(it.toJson()) }; writeAtomic(scriptsF, a.toString()) }
     @Synchronized fun put(s: Script) { val l = list(); val i = l.indexOfFirst { it.id == s.id }; if (i >= 0) l[i] = s else l.add(0, s); write(l) }
     @Synchronized fun delete(id: String) { write(list().filter { it.id != id }) }
     fun get(id: String): Script? = list().firstOrNull { it.id == id }
@@ -126,14 +158,19 @@ class Store(ctx: Context) {
     } catch (e: Exception) { null }
 
     @Synchronized fun history(): List<HistItem> {
-        val out = mutableListOf<HistItem>()
-        try { val a = JSONArray(histF.readText()); for (i in 0 until a.length()) { val o = a.getJSONObject(i); out.add(HistItem(o.getLong("t"), o.getString("n"), o.getInt("c"), o.getInt("s"), o.optString("w"))) } } catch (e: Exception) { }
-        return out
+        if (histF.exists()) {
+            try {
+                val a = JSONArray(histF.readText()); val out = mutableListOf<HistItem>()
+                for (i in 0 until a.length()) { val o = a.getJSONObject(i); out.add(HistItem(o.getLong("t"), o.getString("n"), o.getInt("c"), o.getInt("s"), o.optString("w"))) }
+                return out
+            } catch (e: Exception) { corrupted(histF, L.t("السجل", "history")) }
+        }
+        return emptyList()
     }
     @Synchronized fun addHistory(h: HistItem) {
         val l = (listOf(h) + history()).take(30); val a = JSONArray()
         l.forEach { a.put(JSONObject().put("t", it.time).put("n", it.name).put("c", it.clicks).put("s", it.secs).put("w", it.why)) }
-        histF.writeText(a.toString())
+        writeAtomic(histF, a.toString())
     }
     @Synchronized fun clearHistory() { histF.delete() }
 }
