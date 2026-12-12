@@ -23,7 +23,7 @@ object Updater {
         val c = URL(url).openConnection() as HttpURLConnection
         c.connectTimeout = 15000; c.readTimeout = 20000
         c.setRequestProperty("Accept", "application/vnd.github+json"); c.setRequestProperty("User-Agent", "BPlusAutoClicker")
-        return c.inputStream.bufferedReader().use { it.readText() }
+        return try { c.inputStream.bufferedReader().use { it.readText() } } finally { c.disconnect() }
     }
 
     fun newer(a: String, b: String): Boolean {
@@ -35,32 +35,25 @@ object Updater {
 
     private fun parse(r: JSONObject): Release? {
         if (r.optBoolean("draft")) return null
-        val v = r.getString("tag_name").trimStart('v')
-        val assets = r.getJSONArray("assets"); var apk: JSONObject? = null
-        for (k in 0 until assets.length()) { val s = assets.getJSONObject(k); if (s.getString("name").endsWith(".apk")) apk = s }
-        if (apk == null) return null
+        val v = r.optString("tag_name").removePrefix("v")
+        if (!v.matches(Regex("[0-9]{1,6}\\.[0-9]{1,6}\\.[0-9]{1,6}"))) return null
+        val assets = r.optJSONArray("assets") ?: return null
+        val apk = (0 until assets.length()).mapNotNull { assets.optJSONObject(it) }.singleOrNull { it.optString("name").endsWith(".apk") } ?: return null
+        val uri = Uri.parse(apk.optString("browser_download_url"))
+        if (uri.scheme != "https" || uri.host != "github.com" || !uri.path.orEmpty().startsWith("/Bplus-Software/Bplus-Autoclicker/releases/download/")) return null
         val body = r.optString("body", "")
         val m = Regex("SHA-?256[^0-9a-fA-F]{0,10}([0-9a-fA-F]{64})", RegexOption.IGNORE_CASE).find(body)
         return Release(v, apk.getString("browser_download_url"), apk.optLong("size"), m?.groupValues?.get(1)?.lowercase() ?: "", body.take(300), r.optBoolean("prerelease"))
     }
 
-    /** Returns the newest release (including pre-releases) that has an APK and a SHA-256, or null.
-     *  GitHub's release list can lag behind a new release (a 1.0.10 was missing for over 30 minutes), so the
-     *  list is not trusted alone: the next few version tags are also looked up directly. */
-    fun latest(cur: String = "", includePre: Boolean = true): Release? {
+    /** Propagate API failures instead of calling a failed check "up to date". */
+    fun latest(includePre: Boolean = true): Release? = select(JSONArray(get(API)), includePre)
+
+    internal fun select(items: JSONArray, includePre: Boolean): Release? {
         var best: Release? = null
-        fun offer(rel: Release?) { if (rel != null && (includePre || !rel.pre) && (best == null || newer(rel.version, best!!.version))) best = rel }
-        try { val a = JSONArray(get(API)); for (i in 0 until a.length()) offer(parse(a.getJSONObject(i))) } catch (e: Exception) { }
-        val base = (best?.version ?: cur).ifEmpty { cur }
-        val parts = base.split('.').map { it.toIntOrNull() ?: 0 }
-        if (parts.size >= 3) {
-            val tags = ArrayList<String>()
-            for (n in 1..6) tags.add("${parts[0]}.${parts[1]}.${parts[2] + n}")
-            tags.add("${parts[0]}.${parts[1] + 1}.0"); tags.add("${parts[0] + 1}.0.0")
-            for (t in tags) try {
-                val r = JSONObject(get("https://api.github.com/repos/Bplus-Software/Bplus-Autoclicker/releases/tags/v$t"))
-                offer(parse(r))
-            } catch (e: Exception) { }
+        for (i in 0 until items.length()) {
+            val rel = items.optJSONObject(i)?.let { parse(it) } ?: continue
+            if ((includePre || !rel.pre) && (best == null || newer(rel.version, best.version))) best = rel
         }
         return best
     }
@@ -69,36 +62,53 @@ object Updater {
     class Dl(val file: File?, val hashBad: Boolean)
 
     fun download(ctx: Context, r: Release, progress: (Int) -> Unit): Dl {
+        var file: File? = null
+        var keep = false
+        var conn: HttpURLConnection? = null
         return try {
-            val dir = File(ctx.cacheDir, "update"); dir.mkdirs(); dir.listFiles()?.forEach { it.delete() }
-            val f = File(dir, "BPlus-AutoClicker-${r.version}.apk")
-            val c = URL(r.apkUrl).openConnection() as HttpURLConnection
+            val dir = File(ctx.cacheDir, "update"); dir.mkdirs()
+            dir.listFiles()?.filter { it.lastModified() < System.currentTimeMillis() - 86400_000L }?.forEach { it.delete() }
+            val f = File.createTempFile("bplus-update-", ".apk", dir); file = f
+            val c = URL(r.apkUrl).openConnection() as HttpURLConnection; conn = c
             c.connectTimeout = 15000; c.readTimeout = 30000; c.setRequestProperty("User-Agent", "BPlusAutoClicker")
             val total = if (c.contentLengthLong > 0) c.contentLengthLong else r.size
             val md = MessageDigest.getInstance("SHA-256")
             c.inputStream.use { i -> f.outputStream().use { o ->
-                val b = ByteArray(65536); var n = 0L; var k: Int
-                while (i.read(b).also { k = it } > 0) { o.write(b, 0, k); md.update(b, 0, k); n += k; if (total > 0) progress((n * 100 / total).toInt()) }
+                val b = ByteArray(65536); var n = 0L; var last = -1
+                while (true) {
+                    val k = i.read(b); if (k == -1) break
+                    n += k
+                    if (n > 100L * 1024 * 1024) throw java.io.IOException("Update exceeds size limit")
+                    o.write(b, 0, k); md.update(b, 0, k)
+                    if (total > 0) {
+                        val pct = (n * 100 / total).coerceIn(0, 100).toInt()
+                        if (pct != last) { last = pct; progress(pct) }
+                    }
+                }
             } }
             val hex = md.digest().joinToString("") { "%02x".format(it) }
-            if (r.sha256.isEmpty() || hex != r.sha256) { f.delete(); Dl(null, true) } else Dl(f, false)
+            if (r.sha256.isEmpty() || hex != r.sha256) Dl(null, true) else { keep = true; Dl(f, false) }
         } catch (e: Exception) { Dl(null, false) }
+        finally { conn?.disconnect(); if (!keep) file?.delete() }
     }
 
-    private fun certs(ctx: Context, path: String?): Set<String> {
-        val pm = ctx.packageManager
-        val info = if (path == null) {
-            if (Build.VERSION.SDK_INT >= 28) pm.getPackageInfo(ctx.packageName, PackageManager.GET_SIGNING_CERTIFICATES)
-            else @Suppress("DEPRECATION") pm.getPackageInfo(ctx.packageName, PackageManager.GET_SIGNATURES)
-        } else {
-            if (Build.VERSION.SDK_INT >= 28) pm.getPackageArchiveInfo(path, PackageManager.GET_SIGNING_CERTIFICATES)
-            else @Suppress("DEPRECATION") pm.getPackageArchiveInfo(path, PackageManager.GET_SIGNATURES)
-        } ?: return emptySet()
+    private fun signingFlags() = if (Build.VERSION.SDK_INT >= 28) PackageManager.GET_SIGNING_CERTIFICATES else @Suppress("DEPRECATION") PackageManager.GET_SIGNATURES
+    private fun certs(info: android.content.pm.PackageInfo): Set<String> {
         val sigs = if (Build.VERSION.SDK_INT >= 28) info.signingInfo?.apkContentsSigners else @Suppress("DEPRECATION") info.signatures
         return sigs?.map { MessageDigest.getInstance("SHA-256").digest(it.toByteArray()).joinToString("") { b -> "%02x".format(b) } }?.toSet() ?: emptySet()
     }
+    private fun versionCode(info: android.content.pm.PackageInfo): Long = if (Build.VERSION.SDK_INT >= 28) info.longVersionCode else @Suppress("DEPRECATION") info.versionCode.toLong()
 
-    fun sameSigner(ctx: Context, apk: File): Boolean { val a = certs(ctx, apk.absolutePath); return a.isNotEmpty() && a == certs(ctx, null) }
+    internal fun isUpgrade(packageName: String, currentCode: Long, candidatePackage: String?, candidateCode: Long, version: String?, expected: String): Boolean =
+        candidatePackage == packageName && candidateCode > currentCode && version == expected
+
+    fun validUpgrade(ctx: Context, apk: File, r: Release): Boolean = try {
+        val pm = ctx.packageManager
+        val installed = pm.getPackageInfo(ctx.packageName, signingFlags())
+        val update = pm.getPackageArchiveInfo(apk.absolutePath, signingFlags())
+        update != null && isUpgrade(ctx.packageName, versionCode(installed), update.packageName, versionCode(update), update.versionName, r.version) &&
+            certs(update).let { it.isNotEmpty() && it == certs(installed) }
+    } catch (e: Exception) { false }
 
     /** Returns false when the user must first allow installs from this app (settings screen is opened). */
     fun install(ctx: Context, apk: File): Boolean {

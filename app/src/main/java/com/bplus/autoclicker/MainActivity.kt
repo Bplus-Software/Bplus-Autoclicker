@@ -137,8 +137,13 @@ class MainActivity : androidx.activity.ComponentActivity() {
         val st = Ui.card(c)
         val r1 = Ui.row(c)
         r1.addView(Ui.tv(c, L.t("الحالة", "Status"), 15f, Th.text, true), LinearLayout.LayoutParams(0, -2, 1f))
-        r1.addView(Ui.tv(c, if (on) L.t("الخدمة مفعّلة", "Service on") else L.t("الخدمة متوقفة", "Service off"), 13f, 0xFFFFFFFF.toInt(), true).apply {
-            background = Ui.bg(if (on) 0xFF1D6B3C.toInt() else 0xFFB3412F.toInt(), 14, c); setPadding(Ui.dp(c, 12), Ui.dp(c, 4), Ui.dp(c, 12), Ui.dp(c, 4)) })
+        val status = when {
+            !on -> L.t("الخدمة متوقفة", "Service off")
+            svc == null -> L.t("الخدمة غير متصلة", "Service not connected")
+            else -> L.t("الخدمة مفعّلة", "Service on")
+        }
+        r1.addView(Ui.tv(c, status, 13f, 0xFFFFFFFF.toInt(), true).apply {
+            background = Ui.bg(if (on && svc != null) 0xFF1D6B3C.toInt() else 0xFFB3412F.toInt(), 14, c); setPadding(Ui.dp(c, 12), Ui.dp(c, 4), Ui.dp(c, 12), Ui.dp(c, 4)) })
         st.addView(r1)
         if (!on) {
             st.addView(Ui.tv(c, L.t("فعّل «B+ AutoClicker» من إمكانية الوصول لتعمل النقرات.", "Turn on \u201cB+ AutoClicker\u201d in Accessibility so taps can run."), 13f, Th.muted).apply { setPadding(0, Ui.dp(c, 6), 0, Ui.dp(c, 6)) })
@@ -148,8 +153,8 @@ class MainActivity : androidx.activity.ComponentActivity() {
         l.addView(Sheet.chips(c, listOf(L.t("نقرة واحدة", "Single tap"), L.t("نقاط متعددة", "Multi point")), prefs.mode) { m ->
             if (m == 0 && d.pts.size > 1) {
                 Sheet.confirm(c, L.t("وضع النقرة الواحدة يستخدم نقطة واحدة فقط؛ سيُحذف ${d.pts.size - 1} نقطة إضافية.", "Single tap mode uses one point only; ${d.pts.size - 1} extra point(s) will be deleted."), L.t("حذف والتبديل", "Delete and switch"), true, onCancel = { render() }) {
-                    prefs.mode = 0
-                    while (d.pts.size > 1) d.pts.removeAt(d.pts.size - 1); store.saveDraft(d); svc?.refreshPoints()
+                    while (d.pts.size > 1) d.pts.removeAt(d.pts.size - 1)
+                    if (store.saveDraft(d)) { prefs.mode = 0; svc?.refreshPoints() }
                     render()
                 }
             } else { prefs.mode = m; render() }
@@ -167,7 +172,7 @@ class MainActivity : androidx.activity.ComponentActivity() {
             { d.stopMin = step(stops, d.stopMin, -1); store.saveDraft(d); render() },
             { d.stopMin = step(stops, d.stopMin, 1); store.saveDraft(d); render() },
             { askNumber(L.t("إيقاف بعد (دقائق، 0 = بلا)", "Stop after (minutes)"), d.stopMin, "", 0, 100_000) { n -> d.stopMin = n; store.saveDraft(d); render() } }))
-        val jr = Ui.switchRow(c, L.t("عشوائية بسيطة في التوقيت", "Slight timing randomness"), L.t("±20% على كل فاصل", "\u00B120% on each delay"), d.jitter) { v -> d.jitter = v; store.saveDraft(d) }
+        val jr = Ui.switchRow(c, L.t("عشوائية بسيطة في التوقيت", "Slight timing randomness"), L.t("±20% على كل فاصل", "\u00B120% on each delay"), d.jitter) { v -> d.jitter = v; if (!store.saveDraft(d)) render() }
         (jr.layoutParams as LinearLayout.LayoutParams).setMargins(0, Ui.dp(c, 6), 0, 0); jr.setBackgroundColor(0); pc.addView(jr)
         l.addView(pc)
         val pts = Ui.card(c)
@@ -188,7 +193,7 @@ class MainActivity : androidx.activity.ComponentActivity() {
         l.addView(Ui.btn(c, L.t("حفظ كسكربت", "Save as script")) {
             if (d.pts.isEmpty()) toast(L.t("لا توجد نقاط لحفظها", "No points to save"))
             else Sheet.ask(c, L.t("اسم السكربت", "Script name"), "", L.t("حفظ", "Save")) { n ->
-                store.put(d.copy(store.newId(), n.trim().ifBlank { L.t("سكربت", "Script") }.take(60))); toast(L.t("تم الحفظ", "Saved"))
+                if (store.put(store.draft().copy(store.newId(), n.trim().ifBlank { L.t("سكربت", "Script") }.take(60)))) toast(L.t("تم الحفظ", "Saved"))
             }
         }, Ui.lp(-1, -2, 0f, 6, c))
         return page
@@ -202,8 +207,9 @@ class MainActivity : androidx.activity.ComponentActivity() {
             body.addView(Ui.tv(this, L.t("لديك نقاط غير محفوظة في الرئيسية. تحميل «${s.name}» سيستبدلها.", "You have unsaved points on Home. Loading \u201c${s.name}\u201d will replace them."), 15f, Th.text))
             var dlg: android.app.Dialog? = null
             body.addView(Sheet.primary(this, L.t("حفظها كسكربت ثم التحميل", "Save them as a script, then load")) {
-                store.put(store.draft().copy(store.newId(), L.t("قبل التحميل", "Before load") + " " + when1(System.currentTimeMillis())))
-                dlg?.dismiss(); loadScriptNow(s) })
+                if (store.put(store.draft().copy(store.newId(), L.t("قبل التحميل", "Before load") + " " + when1(System.currentTimeMillis())).also { it.schedule = 0; it.scheduleConfirmed = false })) {
+                    dlg?.dismiss(); loadScriptNow(s)
+                } })
             body.addView(Sheet.quiet(this, L.t("استبدال بدون حفظ", "Replace without saving"), 0xFFFF7A7A.toInt()) { dlg?.dismiss(); loadScriptNow(s) })
             body.addView(Sheet.quiet(this, L.t("إلغاء", "Cancel"), Th.muted) { dlg?.dismiss() })
             dlg = Sheet.show(this, L.t("استبدال النقاط الحالية؟", "Replace current points?"), body)
@@ -213,7 +219,8 @@ class MainActivity : androidx.activity.ComponentActivity() {
     }
 
     private fun loadScriptNow(s: Script) {
-        store.saveDraft(s.copy("draft", s.name)); if (s.pts.size > 1) prefs.mode = 1
+        if (!store.saveDraft(s.copy("draft", s.name))) return
+        prefs.mode = if (s.pts.size > 1) 1 else prefs.mode
         ClickService.inst?.refreshPoints()
         toast(L.t("تم التحميل. شغّل اللوحة العائمة ثم اضغط تشغيل.", "Loaded. Show the floating panel and press play."))
         tab = 0; sub = null; render()
@@ -222,10 +229,27 @@ class MainActivity : androidx.activity.ComponentActivity() {
     private fun when1(ms: Long): String = SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date(ms))
 
     private fun schedule(s: Script) {
+        if (s.pts.isEmpty()) { toast(L.t("لا توجد نقاط في السكربت", "The script has no points")); return }
+        if (!Alarms.allowed(this)) {
+            Sheet.confirm(this, L.t("اسمح بالمنبّهات والتذكيرات لبدء السكربت في الموعد، ثم ارجع وحدد الوقت. التشغيل اليدوي لا يحتاج هذا الإذن.", "Allow Alarms & reminders for an exact start, then return and choose a time. Manual runs do not need this access."), L.t("فتح الإعدادات", "Open settings"), false) {
+                try { startActivity(Intent(Settings.ACTION_REQUEST_SCHEDULE_EXACT_ALARM, Uri.parse("package:$packageName"))) }
+                catch (e: Exception) { toast(L.t("افتح المنبّهات والتذكيرات في إعدادات الجهاز", "Open Alarms & reminders in system settings")) }
+            }
+            return
+        }
         val now = Calendar.getInstance()
         TimePickerDialog(this, { _, hh, mm ->
             val t = Calendar.getInstance().apply { set(Calendar.HOUR_OF_DAY, hh); set(Calendar.MINUTE, mm); set(Calendar.SECOND, 0); set(Calendar.MILLISECOND, 0); if (timeInMillis <= System.currentTimeMillis()) add(Calendar.DAY_OF_YEAR, 1) }
-            s.schedule = t.timeInMillis; Alarms.arm(this, s); store.put(s)
+            val current = store.get(s.id) ?: return@TimePickerDialog
+            val candidate = current.copy().also { it.schedule = t.timeInMillis; it.scheduleConfirmed = true }
+            if (!Alarms.arm(this, candidate)) {
+                toast(L.t("تعذّرت الجدولة، تحقّق من إذن المنبّهات", "Could not schedule; check Alarms & reminders")); return@TimePickerDialog
+            }
+            if (!store.put(candidate)) {
+                Alarms.cancel(this, s.id)
+                if (current.scheduleConfirmed && current.schedule > System.currentTimeMillis()) Alarms.arm(this, current)
+                return@TimePickerDialog
+            }
             toast(L.t("سيبدأ التشغيل ${when1(t.timeInMillis)} (شغّل الخدمة والشاشة)", "Will start at ${when1(t.timeInMillis)} (service must be on, screen awake)")); render()
         }, now.get(Calendar.HOUR_OF_DAY), now.get(Calendar.MINUTE), false).show()
     }
@@ -234,13 +258,13 @@ class MainActivity : androidx.activity.ComponentActivity() {
         val items = mutableListOf<Triple<String, Int, () -> Any?>>()
         items.add(Triple(L.t("تغيير الاسم", "Rename"), Th.text) { Sheet.ask(this, L.t("اسم السكربت", "Script name"), s.name, L.t("حفظ", "Save")) { n -> s.name = n.trim().ifBlank { s.name }.take(60); store.put(s); render() } })
         items.add(Triple(L.t("جدولة بدء التشغيل", "Schedule start"), Th.text) { schedule(s) })
-        if (s.schedule > System.currentTimeMillis()) items.add(Triple(L.t("إلغاء الجدولة", "Cancel schedule"), Th.text) {
-            Alarms.cancel(this, s.id); s.schedule = 0; store.put(s); render() })
-        items.add(Triple(L.t("نسخ", "Duplicate"), Th.text) { store.put(s.copy(store.newId(), s.name + " 2")); render() })
+        if (s.schedule > 0) items.add(Triple(L.t("إلغاء الجدولة", "Cancel schedule"), Th.text) {
+            if (store.put((store.get(s.id) ?: s).copy().also { it.schedule = 0; it.scheduleConfirmed = false })) Alarms.cancel(this, s.id); render() })
+        items.add(Triple(L.t("نسخ", "Duplicate"), Th.text) { store.put(s.copy(store.newId(), s.name + " 2").also { it.schedule = 0; it.scheduleConfirmed = false }); render() })
         items.add(Triple(L.t("مشاركة / تصدير", "Share / export"), Th.text) {
             startActivity(Intent.createChooser(Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT, store.export(s)), L.t("مشاركة", "Share"))) })
         items.add(Triple(L.t("حذف", "Delete"), 0xFFFF7A7A.toInt()) { Sheet.confirm(this, L.t("حذف «${s.name}»؟", "Delete \u201c${s.name}\u201d?"), L.t("حذف", "Delete"), true) {
-            Alarms.cancel(this, s.id); store.delete(s.id); render() } })
+            if (store.delete(s.id)) Alarms.cancel(this, s.id); render() } })
         Sheet.menu(this, s.name, items)
     }
 
@@ -255,7 +279,13 @@ class MainActivity : androidx.activity.ComponentActivity() {
             r.addView(Ui.tv(c, s.name, 16f, Th.text, true), LinearLayout.LayoutParams(0, -2, 1f))
             r.addView(Ui.tv(c, L.t("${s.pts.size} نقطة", "${s.pts.size} pts") + " \u00B7 " + (if (s.repeat == 0) "\u221E" else "${s.repeat}\u00D7"), 12f, Th.text).apply { background = Ui.bg(if (Th.dark) 0xFF243055.toInt() else 0xFFE4E9F5.toInt(), 14, c); setPadding(Ui.dp(c, 10), Ui.dp(c, 3), Ui.dp(c, 10), Ui.dp(c, 3)) })
             card.addView(r)
-            val sched = if (s.schedule > System.currentTimeMillis()) L.t("مجدول: ${when1(s.schedule)}", "Scheduled: ${when1(s.schedule)}") else Timing.label(s.interval)
+            val sched = when {
+                s.schedule == 0L -> Timing.label(s.interval)
+                !s.scheduleConfirmed -> L.t("جدولة من نسخة سابقة: حدّد الموعد من جديد", "Schedule from an older version: choose a new time")
+                s.schedule <= System.currentTimeMillis() -> L.t("لم يُؤكّد بدء الجدولة", "Scheduled start not confirmed")
+                !Alarms.allowed(c) -> L.t("الجدولة معلّقة: إذن المنبّهات غير متاح", "Schedule paused: alarms access is off")
+                else -> L.t("مجدول: ${when1(s.schedule)}", "Scheduled: ${when1(s.schedule)}")
+            }
             card.addView(Ui.tv(c, sched, 12f, Th.muted).apply { setPadding(0, Ui.dp(c, 4), 0, Ui.dp(c, 8)) })
             val br = Ui.row(c)
             br.addView(Ui.btn(c, L.t("تحميل", "Load"), true) { loadScript(s) }, Ui.lp(0, -2, 1f, 2, c))
@@ -266,7 +296,7 @@ class MainActivity : androidx.activity.ComponentActivity() {
             val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
             val txt = cm.primaryClip?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.coerceToText(this)?.toString() ?: ""
             val s = store.import(txt)
-            if (s == null) toast(L.t("لا يوجد سكربت صالح في الحافظة", "No valid script in the clipboard")) else { store.put(s); toast(L.t("تم الاستيراد", "Imported")); render() }
+            if (s == null) toast(L.t("لا يوجد سكربت صالح في الحافظة", "No valid script in the clipboard")) else if (store.put(s)) { toast(L.t("تم الاستيراد", "Imported")); render() }
         }, Ui.lp(-1, -2, 0f, 6, c))
         return page
     }
@@ -365,19 +395,28 @@ class MainActivity : androidx.activity.ComponentActivity() {
     }
 
     // ---------------- Updates ----------------
+    private var checkingUpdate = false
+    private var downloadingUpdate = false
     private fun mb(b: Long) = String.format(Locale.US, "%.1f", b / 1048576.0)
 
     /** silent = launch-time check: stays quiet unless a newer version exists. */
     private fun checkUpdate(silent: Boolean) {
+        if (checkingUpdate || downloadingUpdate) { if (!silent) toast(L.t("التحقق أو التنزيل جارٍ بالفعل", "An update check or download is already running")); return }
+        checkingUpdate = true
         val dlg = if (silent) null else AlertDialog.Builder(this).setMessage(L.t("جاري التحقق...", "Checking...")).setCancelable(false).create().also { rtlD(it) }.also { it.show() }
         thread {
             val cur = packageManager.getPackageInfo(packageName, 0).versionName ?: "0"
-            val r = try { Updater.latest(cur, prefs.prerelease) } catch (e: Exception) { null }
+            val check = runCatching { Updater.latest(prefs.prerelease) }
             ui.post {
+                checkingUpdate = false
+                val r = check.getOrNull()
                 if (isFinishing || isDestroyed) return@post
                 dlg?.dismiss()
                 prefs.lastCheck = System.currentTimeMillis()
-                if (r == null) { if (!silent) toast(L.t("تعذر التحقق من التحديث", "Could not check for updates")); return@post }
+                if (r == null) {
+                    if (!silent) toast(if (check.isFailure) L.t("تعذّر التحقق من التحديث", "Could not check for updates") else L.t("لم يُعثر على إصدار متاح لقناة التحديث الحالية", "No release found for the current update channel"))
+                    return@post
+                }
                 if (!Updater.newer(r.version, cur)) { if (!silent) toast(L.t("أنت على آخر إصدار ($cur)", "You are on the latest version ($cur)")); return@post }
                 if (r.sha256.isEmpty()) { if (!silent) toast(L.t("هذا الإصدار بدون بصمة تحقق، لن يتم تثبيته", "This release has no checksum, it will not be installed")); return@post }
                 val body = Ui.col(this)
@@ -393,6 +432,8 @@ class MainActivity : androidx.activity.ComponentActivity() {
     }
 
     private fun doUpdate(r: Release) {
+        if (downloadingUpdate) return
+        downloadingUpdate = true
         val body = Ui.col(this)
         val pct = Ui.tv(this, "0%", 22f, Th.text, true)
         val bar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal); bar.max = 100
@@ -401,15 +442,19 @@ class MainActivity : androidx.activity.ComponentActivity() {
         val dlg = Sheet.show(this, L.t("جاري التنزيل", "Downloading"), body); dlg.setCancelable(false)
         thread {
             val res = Updater.download(this, r) { p -> ui.post { if (!isFinishing && !isDestroyed) { pct.text = "$p%"; bar.progress = p } } }
+            val f = res.file
+            val verified = f != null && Updater.validUpgrade(this, f, r)
             ui.post {
-                if (isFinishing || isDestroyed) return@post
+                downloadingUpdate = false
+                if (isFinishing || isDestroyed) { f?.delete(); return@post }
                 dlg.dismiss()
-                val f = res.file
                 when {
                     f == null && res.hashBad -> toast(L.t("الملف الذي نُزّل لا يطابق البصمة، أُلغي التثبيت", "The downloaded file does not match its checksum, install cancelled"))
                     f == null -> toast(L.t("تعذّر التنزيل، تحقق من الاتصال بالإنترنت", "The download failed, check the internet connection"))
-                    !Updater.sameSigner(this, f) -> { f.delete(); toast(L.t("توقيع الملف لا يطابق التطبيق، تم الإلغاء", "Signature does not match this app, cancelled")) }
-                    else -> if (!Updater.install(this, f)) toast(L.t("اسمح بالتثبيت من هذا التطبيق ثم أعد المحاولة", "Allow installs from this app, then try again"))
+                    !verified -> { f.delete(); toast(L.t("الحزمة أو الإصدار أو التوقيع غير مطابق؛ أُلغي التثبيت", "Package, version or signature does not match; install cancelled")) }
+                    else -> try {
+                        if (!Updater.install(this, f)) { f.delete(); toast(L.t("اسمح بالتثبيت من هذا التطبيق ثم أعد المحاولة", "Allow installs from this app, then try again")) }
+                    } catch (e: Exception) { f.delete(); toast(L.t("تعذّر فتح مثبّت أندرويد", "Could not open the Android installer")) }
                 }
             }
         }

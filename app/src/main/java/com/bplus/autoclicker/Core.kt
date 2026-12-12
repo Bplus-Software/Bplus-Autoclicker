@@ -64,15 +64,15 @@ class Pt(var type: Int, var x: Int, var y: Int, var x2: Int = 0, var y2: Int = 0
 
 class Script(
     var id: String, var name: String, var pts: MutableList<Pt> = mutableListOf(),
-    var interval: Int = 500, var jitter: Boolean = false, var repeat: Int = 0, var stopMin: Int = 0, var schedule: Long = 0
+    var interval: Int = 500, var jitter: Boolean = false, var repeat: Int = 0, var stopMin: Int = 0, var schedule: Long = 0, var scheduleConfirmed: Boolean = false
 ) {
     fun copy(newId: String = id, newName: String = name) =
-        Script(newId, newName, pts.map { it.copy() }.toMutableList(), interval, jitter, repeat, stopMin, schedule)
+        Script(newId, newName, pts.map { it.copy() }.toMutableList(), interval, jitter, repeat, stopMin, schedule, scheduleConfirmed)
 
     fun toJson(): JSONObject {
         val a = JSONArray(); pts.forEach { a.put(it.toJson()) }
         return JSONObject().put("id", id).put("name", name).put("interval", interval).put("jitter", jitter)
-            .put("repeat", repeat).put("stopMin", stopMin).put("schedule", schedule).put("pts", a)
+            .put("repeat", repeat).put("stopMin", stopMin).put("schedule", schedule).put("scheduleConfirmed", scheduleConfirmed).put("pts", a)
     }
 
     companion object {
@@ -81,7 +81,7 @@ class Script(
             for (i in 0 until minOf(a.length(), 200)) pts.add(Pt.from(a.getJSONObject(i)))
             return Script(o.optString("id", "s" + System.nanoTime()), o.optString("name", "Script").take(60),
                 pts, o.optInt("interval", 500).coerceIn(1, 3_600_000), o.optBoolean("jitter"),
-                o.optInt("repeat", 0).coerceAtLeast(0), o.optInt("stopMin", 0).coerceAtLeast(0), o.optLong("schedule", 0))
+                o.optInt("repeat", 0).coerceAtLeast(0), o.optInt("stopMin", 0).coerceAtLeast(0), o.optLong("schedule", 0), o.optBoolean("scheduleConfirmed"))
         }
     }
 }
@@ -109,68 +109,92 @@ class Store(ctx: Context) {
     private val draftF = File(dir, "draft.json")
     private val histF = File(dir, "history.json")
 
-    /** Writes via a temp file + rename, so a kill mid-write never leaves a half-written file. */
-    private fun writeAtomic(f: File, text: String) {
-        try {
-            val tmp = File(f.parentFile, f.name + ".tmp")
-            tmp.writeText(text)
-            if (!tmp.renameTo(f)) { f.writeText(text); tmp.delete() }
-        } catch (e: Exception) { }
+    /** Commit only after the complete replacement has been flushed. Never truncate the original on failure. */
+    private fun writeAtomic(f: File, text: String): Boolean {
+        var tmp: File? = null
+        return try {
+            val part = File.createTempFile(f.name, ".tmp", dir)
+            tmp = part
+            part.outputStream().use { out -> out.write(text.toByteArray(Charsets.UTF_8)); out.fd.sync() }
+            check(part.renameTo(f)) { "Could not replace storage file" }
+            true
+        } catch (e: Exception) {
+            notify(L.t("تعذّر الحفظ. لم تُستبدل البيانات السابقة.", "Could not save. Previous data was not replaced."))
+            false
+        } finally { tmp?.delete() }
     }
 
-    /** A file that exists but cannot be parsed is kept as a .bak copy and the user is told, instead of silently showing nothing. */
-    private fun corrupted(f: File, label: String) {
-        try { f.copyTo(File(f.parentFile, f.name + ".bak"), overwrite = true); f.delete() } catch (e: Exception) { }
-        Handler(Looper.getMainLooper()).post {
-            try { Toast.makeText(app, L.t("تعذّرت قراءة $label المحفوظة، وحُفظت نسخة احتياطية منها", "Could not read the saved $label; a backup copy was kept"), Toast.LENGTH_LONG).show() } catch (e: Exception) { }
-        }
+    private fun notify(message: String) {
+        Handler(Looper.getMainLooper()).post { Toast.makeText(app, message, Toast.LENGTH_LONG).show() }
     }
 
-    @Synchronized fun draft(): Script {
+    private fun corrupted(f: File, label: String): Boolean {
+        val backup = File(dir, f.name + ".bak").let { if (!it.exists()) it else File(dir, f.name + "." + java.util.UUID.randomUUID() + ".bak") }
+        val kept = f.renameTo(backup)
+        notify(if (kept) L.t("تعذّرت قراءة $label، وحُفظت نسخة احتياطية", "Could not read $label; a backup was kept")
+            else L.t("تعذّرت قراءة $label أو حفظ نسخة منها", "Could not read or back up $label"))
+        return kept
+    }
+
+    private fun unreadable(label: String) = notify(L.t("تعذّرت قراءة $label", "Could not read $label"))
+
+    @Synchronized fun draft(): Script = readDraft() ?: Script("draft", "")
+
+    private fun readDraft(): Script? {
         if (draftF.exists()) {
             try { return Script.from(JSONObject(draftF.readText())).also { it.id = "draft" } }
-            catch (e: Exception) { corrupted(draftF, L.t("المسودة", "draft")) }
+            catch (e: org.json.JSONException) { if (!corrupted(draftF, L.t("المسودة", "draft"))) return null }
+            catch (e: java.io.IOException) { unreadable(L.t("المسودة", "draft")); return null }
         }
         return Script("draft", "")
     }
-    @Synchronized fun saveDraft(s: Script) { s.id = "draft"; writeAtomic(draftF, s.toJson().toString()) }
 
-    @Synchronized fun list(): MutableList<Script> {
+    @Synchronized fun saveDraft(s: Script): Boolean =
+        readDraft() != null && writeAtomic(draftF, s.copy("draft").toJson().toString())
+
+    @Synchronized fun list(): MutableList<Script> = readScripts() ?: mutableListOf()
+
+    private fun readScripts(): MutableList<Script>? {
         if (scriptsF.exists()) {
             try {
                 val a = JSONArray(scriptsF.readText()); val out = mutableListOf<Script>()
                 for (i in 0 until a.length()) out.add(Script.from(a.getJSONObject(i)))
                 return out
-            } catch (e: Exception) { corrupted(scriptsF, L.t("السكربتات", "scripts")) }
+            } catch (e: org.json.JSONException) { if (!corrupted(scriptsF, L.t("السكربتات", "scripts"))) return null }
+            catch (e: java.io.IOException) { unreadable(L.t("السكربتات", "scripts")); return null }
         }
         return mutableListOf()
     }
-    @Synchronized private fun write(l: List<Script>) { val a = JSONArray(); l.forEach { a.put(it.toJson()) }; writeAtomic(scriptsF, a.toString()) }
-    @Synchronized fun put(s: Script) { val l = list(); val i = l.indexOfFirst { it.id == s.id }; if (i >= 0) l[i] = s else l.add(0, s); write(l) }
-    @Synchronized fun delete(id: String) { write(list().filter { it.id != id }) }
+    @Synchronized private fun write(l: List<Script>): Boolean { val a = JSONArray(); l.forEach { a.put(it.toJson()) }; return writeAtomic(scriptsF, a.toString()) }
+    @Synchronized fun put(s: Script): Boolean { val l = readScripts() ?: return false; val i = l.indexOfFirst { it.id == s.id }; if (i >= 0) l[i] = s else l.add(0, s); return write(l) }
+    @Synchronized fun delete(id: String): Boolean = readScripts()?.let { write(it.filter { script -> script.id != id }) } ?: false
     fun get(id: String): Script? = list().firstOrNull { it.id == id }
-    fun newId() = "s" + System.currentTimeMillis().toString(36) + Random().nextInt(1000)
+    fun newId() = "s" + java.util.UUID.randomUUID()
 
     fun export(s: Script): String = s.toJson().put("app", "bplus-autoclicker").toString()
     fun import(text: String): Script? = try {
         val o = JSONObject(text.trim()); if (o.optString("app") != "bplus-autoclicker") null
-        else Script.from(o).also { it.id = newId(); it.schedule = 0 }
+        else Script.from(o).also { it.id = newId(); it.schedule = 0; it.scheduleConfirmed = false }
     } catch (e: Exception) { null }
 
-    @Synchronized fun history(): List<HistItem> {
+    @Synchronized fun history(): List<HistItem> = readHistory() ?: emptyList()
+
+    private fun readHistory(): List<HistItem>? {
         if (histF.exists()) {
             try {
                 val a = JSONArray(histF.readText()); val out = mutableListOf<HistItem>()
                 for (i in 0 until a.length()) { val o = a.getJSONObject(i); out.add(HistItem(o.getLong("t"), o.getString("n"), o.getInt("c"), o.getInt("s"), o.optString("w"))) }
                 return out
-            } catch (e: Exception) { corrupted(histF, L.t("السجل", "history")) }
+            } catch (e: org.json.JSONException) { if (!corrupted(histF, L.t("السجل", "history"))) return null }
+            catch (e: java.io.IOException) { unreadable(L.t("السجل", "history")); return null }
         }
         return emptyList()
     }
     @Synchronized fun addHistory(h: HistItem) {
-        val l = (listOf(h) + history()).take(30); val a = JSONArray()
+        val previous = readHistory() ?: return
+        val l = (listOf(h) + previous).take(30); val a = JSONArray()
         l.forEach { a.put(JSONObject().put("t", it.time).put("n", it.name).put("c", it.clicks).put("s", it.secs).put("w", it.why)) }
         writeAtomic(histF, a.toString())
     }
-    @Synchronized fun clearHistory() { histF.delete() }
+    @Synchronized fun clearHistory() { writeAtomic(histF, "[]") }
 }

@@ -23,7 +23,7 @@ import java.io.File
 /** Tests for the code-review fixes: data-loss guards, missed schedules, boot re-arm, confirms. */
 @RunWith(RobolectricTestRunner::class)
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
-@Config(sdk = [34], qualifiers = "w360dp-h740dp-xhdpi")
+@Config(sdk = [34], qualifiers = "w360dp-h740dp-xhdpi", shadows = [TestAlarmManager::class])
 class ReviewTest {
     private val out = File("/tmp/ac/renders").apply { mkdirs() }
     private val ctx get() = RuntimeEnvironment.getApplication()
@@ -80,8 +80,12 @@ class ReviewTest {
         ClickService.inst = null
         Prefs(ctx).lang = 1
         val st = Store(ctx); st.clearHistory()
-        st.put(Script("sch1", "مجدول", mutableListOf(Pt(PT.TAP, 1, 1)), schedule = System.currentTimeMillis() + 60000))
-        ScheduleReceiver().onReceive(ctx, Intent().putExtra("id", "sch1"))
+        st.put(Script("sch1", "مجدول", mutableListOf(Pt(PT.TAP, 1, 1)), schedule = System.currentTimeMillis() - 1, scheduleConfirmed = true))
+        val scheduled = st.get("sch1")!!.schedule
+        val delivery = Intent().setData(android.net.Uri.parse("bplus-autoclicker://schedule/sch1"))
+        ScheduleReceiver().onReceive(ctx, delivery.putExtra("at", scheduled - 1))
+        assertEquals(scheduled, st.get("sch1")!!.schedule)
+        ScheduleReceiver().onReceive(ctx, delivery.putExtra("at", scheduled))
         assertEquals(0L, Store(ctx).get("sch1")!!.schedule)
         val h = Store(ctx).history()
         assertEquals(1, h.size); assertEquals(0, h[0].clicks); assertEquals("مجدول", h[0].name)
@@ -92,13 +96,14 @@ class ReviewTest {
         Prefs(ctx).lang = 1
         val st = Store(ctx); st.clearHistory()
         val future = System.currentTimeMillis() + 3600_000
-        st.put(Script("fut", "قادم", mutableListOf(Pt(PT.TAP, 1, 1)), schedule = future))
-        st.put(Script("past", "فائت", mutableListOf(Pt(PT.TAP, 2, 2)), schedule = System.currentTimeMillis() - 1000))
+        st.put(Script("fut", "قادم", mutableListOf(Pt(PT.TAP, 1, 1)), schedule = future, scheduleConfirmed = true))
+        st.put(Script("past", "فائت", mutableListOf(Pt(PT.TAP, 2, 2)), schedule = System.currentTimeMillis() - 1000, scheduleConfirmed = true))
+        val am = ctx.getSystemService(Context.ALARM_SERVICE) as AlarmManager
+        TestAlarmManager.allowed = true
         BootReceiver().onReceive(ctx, Intent(Intent.ACTION_BOOT_COMPLETED))
         assertEquals(future, Store(ctx).get("fut")!!.schedule)
         assertEquals(0L, Store(ctx).get("past")!!.schedule)
         assertTrue(Store(ctx).history().any { it.name == "فائت" && it.why.contains("فاتت") })
-        val am = ctx.getSystemService(Context.ALARM_SERVICE) as AlarmManager
         assertNotNull("alarm re-armed after boot", Shadows.shadowOf(am).nextScheduledAlarm)
     }
 
@@ -154,4 +159,54 @@ class ReviewTest {
         assertTrue(clickText(dlg.window!!.decorView, "مسح"))
         assertTrue(Store(ctx).draft().pts.isEmpty())
     }
+    @Test fun missingAlarmAccessDoesNotScheduleAndShowsSettingsChoice() {
+        val a = activity()
+        val am = ctx.getSystemService(Context.ALARM_SERVICE) as AlarmManager
+        TestAlarmManager.allowed = false
+        val s = Script("exact", "مجدول", mutableListOf(Pt(PT.TAP, 1, 1)))
+        Store(ctx).put(s)
+        val m = MainActivity::class.java.getDeclaredMethod("schedule", Script::class.java).apply { isAccessible = true }
+        m.invoke(a, s)
+        val dlg = ShadowDialog.getLatestDialog()
+        assertTrue(dlg.isShowing)
+        saveDialog(dlg, "review-alarm-access-ar")
+        assertTrue(clickText(dlg.window!!.decorView, "إلغاء"))
+        assertEquals(0L, Store(ctx).get("exact")!!.schedule)
+        assertNull(Shadows.shadowOf(am).nextScheduledAlarm)
+    }
+
+    @Test fun legacyScheduleIsNotSilentlyRearmed() {
+        val s = Script("legacy", "Old schedule", mutableListOf(Pt(PT.TAP, 1, 1)), schedule = System.currentTimeMillis() + 3600000)
+        Store(ctx).put(s)
+        BootReceiver().onReceive(ctx, Intent(Intent.ACTION_MY_PACKAGE_REPLACED))
+        val am = ctx.getSystemService(Context.ALARM_SERVICE) as AlarmManager
+        assertNull(Shadows.shadowOf(am).nextScheduledAlarm)
+        assertEquals(s.schedule, Store(ctx).get(s.id)!!.schedule)
+        assertFalse(Store(ctx).get(s.id)!!.scheduleConfirmed)
+    }
+
+    @Test fun updateMetadataOnlyAllowsTheExpectedNewerApp() {
+        assertTrue(Updater.isUpgrade("app", 2, "app", 3, "1.0.2", "1.0.2"))
+        assertFalse(Updater.isUpgrade("app", 2, "other", 3, "1.0.2", "1.0.2"))
+        assertFalse(Updater.isUpgrade("app", 2, "app", 2, "1.0.2", "1.0.2"))
+        assertFalse(Updater.isUpgrade("app", 2, "app", 3, "1.0.1", "1.0.2"))
+    }
+
+    @Test fun failedStorageWriteCannotReportSuccess() {
+        val directory = File(ctx.filesDir, "data")
+        directory.deleteRecursively()
+        assertTrue(directory.createNewFile())
+        try { assertFalse(Store(ctx).put(Script("x", "cannot write"))) }
+        finally { directory.delete() }
+    }
+}
+
+@org.robolectric.annotation.Implements(AlarmManager::class)
+class TestAlarmManager : org.robolectric.shadows.ShadowAlarmManager() {
+    companion object {
+        var allowed = true
+        @JvmStatic @org.robolectric.annotation.Resetter fun resetAccess() { allowed = true }
+    }
+    @org.robolectric.annotation.Implementation
+    override fun canScheduleExactAlarms(): Boolean = allowed
 }

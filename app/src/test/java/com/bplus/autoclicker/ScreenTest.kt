@@ -126,4 +126,38 @@ class ScreenTest {
         assertFalse(svc.markersHidden)
         svc.hidePanel()
     }
+    @Test fun finalWaitIsHonoredAndCancelledGestureIsNotSuccess() {
+        seed(true)
+        val c = RuntimeEnvironment.getApplication()
+        val st = Store(c); st.clearHistory()
+        st.saveDraft(Script("draft", "", mutableListOf(Pt(PT.WAIT, 0, 0, delay = 500)), repeat = 1))
+        val svc = Robolectric.buildService(ClickService::class.java).create().get()
+        svc.onServiceConnected(); svc.startRun()
+        assertTrue(svc.running)
+        org.robolectric.shadows.ShadowLooper.idleMainLooper(499, java.util.concurrent.TimeUnit.MILLISECONDS)
+        assertTrue(svc.running)
+        org.robolectric.shadows.ShadowLooper.idleMainLooper(1, java.util.concurrent.TimeUnit.MILLISECONDS)
+        assertFalse(svc.running)
+        st.saveDraft(Script("draft", "", mutableListOf(Pt(PT.TAP, 100, 200)), repeat = 1))
+        svc.startRun()
+        val shadow = org.robolectric.shadow.api.Shadow.extract<org.robolectric.shadows.ShadowAccessibilityService>(svc)
+        val gesture = shadow.gesturesDispatched.last()
+        gesture.callback()?.onCancelled(gesture.description())
+        assertFalse(svc.running)
+        assertEquals(0, st.history().first().clicks)
+        assertTrue(st.history().first().why.contains("أُلغي"))
+    }
+
+    @Test fun runningBubbleKeepsEyeAccessible() {
+        seed(true)
+        var toggles = 0
+        val ui = PanelUi(RuntimeEnvironment.getApplication(), 2, PanelActions({}, {}, {}, {}, {}, { _, _ -> }, {}, { toggles++ }))
+        val row = (ui.view as android.view.ViewGroup).getChildAt(0) as android.view.ViewGroup
+        val eye = row.getChildAt(1)
+        assertEquals(View.GONE, eye.visibility)
+        ui.setRunning(true)
+        assertEquals(View.VISIBLE, eye.visibility)
+        eye.performClick()
+        assertEquals(1, toggles)
+    }
 }

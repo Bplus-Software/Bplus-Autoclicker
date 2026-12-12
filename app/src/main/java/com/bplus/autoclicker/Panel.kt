@@ -22,6 +22,7 @@ class PanelUi(val ctx: Context, val style: Int, val actions: PanelActions) {
     val view: View
     private val play: Ic
     private var eye: Ic? = null
+    private var quickEye: Ic? = null
     private var bubble: View? = null
     private var menu: LinearLayout? = null
     var running = false; private set
@@ -29,6 +30,15 @@ class PanelUi(val ctx: Context, val style: Int, val actions: PanelActions) {
     private fun btn(kind: Int, fill: Int, f: () -> Unit): Ic {
         val s = Ui.dp(ctx, 42)
         val i = Ic(ctx, kind, fill); i.setOnClickListener { f() }
+        i.contentDescription = when (kind) {
+            Ic.PLAY -> L.t("تشغيل", "Play")
+            Ic.PLUS -> L.t("إضافة نقطة", "Add point")
+            Ic.MINUS -> L.t("حذف آخر نقطة", "Remove last point")
+            Ic.EYE -> L.t("إخفاء النقاط", "Hide points")
+            Ic.GEAR -> L.t("فتح التطبيق", "Open app")
+            Ic.CLOSE -> L.t("إغلاق اللوحة", "Close panel")
+            else -> null
+        }
         i.layoutParams = LinearLayout.LayoutParams(s, s).also { it.setMargins(Ui.dp(ctx, 3), Ui.dp(ctx, 3), Ui.dp(ctx, 3), Ui.dp(ctx, 3)) }
         return i
     }
@@ -81,10 +91,14 @@ class PanelUi(val ctx: Context, val style: Int, val actions: PanelActions) {
                     }
                 }
                 b.isClickable = true; bubble = b
+                b.contentDescription = L.t("فتح لوحة B+", "Open B+ panel")
                 val m = box(true); menu = m
                 m.addView(grip()); addButtons(m); m.visibility = View.GONE
                 b.setOnClickListener { if (running) actions.onPlay() else m.visibility = if (m.visibility == View.GONE) View.VISIBLE else View.GONE }
-                root.addView(b, LinearLayout.LayoutParams(Ui.dp(ctx, 54), Ui.dp(ctx, 54)))
+                val top = Ui.row(ctx)
+                top.addView(b, LinearLayout.LayoutParams(Ui.dp(ctx, 54), Ui.dp(ctx, 54)))
+                quickEye = btn(Ic.EYE, panelBg) { actions.onEye() }.also { it.visibility = View.GONE; top.addView(it) }
+                root.addView(top)
                 root.addView(m, LinearLayout.LayoutParams(-2, -2).also { it.topMargin = Ui.dp(ctx, 6) })
                 view = root
             }
@@ -94,11 +108,19 @@ class PanelUi(val ctx: Context, val style: Int, val actions: PanelActions) {
         }
     }
 
-    fun setMarkersHidden(h: Boolean) { eye?.k = if (h) Ic.EYE_OFF else Ic.EYE }
+    fun setMarkersHidden(h: Boolean) {
+        listOfNotNull(eye, quickEye).forEach { i ->
+            i.k = if (h) Ic.EYE_OFF else Ic.EYE
+            i.contentDescription = if (h) L.t("إظهار النقاط", "Show points") else L.t("إخفاء النقاط", "Hide points")
+        }
+    }
 
     fun setRunning(r: Boolean) {
         running = r
         play.k = if (r) Ic.STOP else Ic.PLAY
+        play.contentDescription = if (r) L.t("إيقاف", "Stop") else L.t("تشغيل", "Play")
+        bubble?.contentDescription = if (r) L.t("إيقاف", "Stop") else L.t("فتح لوحة B+", "Open B+ panel")
+        quickEye?.visibility = if (r) View.VISIBLE else View.GONE
         play.fill = if (r) 0xFFE5484D.toInt() else Th.accent; play.invalidate()
         if (r) menu?.visibility = View.GONE
         bubble?.invalidate()
